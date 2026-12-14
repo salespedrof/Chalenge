@@ -941,8 +941,9 @@ function rebuildSS(e){
 const LS='elevate-tablet-v1';
 let S = {user:[], ov:{}, ev:[], hist:[], offline:false, tec:'T01', seq:1, now:null, speed:1, paused:false, gen:null, os:[], osSeq:0, leve:false, apres:false, modo:'real', anchor:null, demoNow:null, login:null, resp:null};
 let memoryOnly = false;
-function load(){ try{ const t=localStorage.getItem(LS); if(t) Object.assign(S, JSON.parse(t)); }catch(err){ memoryOnly=true; } }
-function save(){ try{ localStorage.setItem(LS, JSON.stringify(S)); }catch(err){ memoryOnly=true; } }
+let lastSaved = null;
+function load(){ try{ const t=localStorage.getItem(LS); if(t){ Object.assign(S, JSON.parse(t)); lastSaved=t; } }catch(err){ memoryOnly=true; } }
+function save(){ const t=JSON.stringify(S); if(t===lastSaved) return; try{ localStorage.setItem(LS, t); lastSaved=t; }catch(err){ memoryOnly=true; } }
 load();
 function applyState(){
   for(const [id,o] of Object.entries(S.ov)){ if(DSAT[id]) Object.assign(DSAT[id], o); }
@@ -1122,6 +1123,7 @@ function setModo(m, quiet){
 $('#btnModo').onclick=()=> setModo(isReal() ? 'demo' : 'real');
 let lastFull = Date.now();
 setInterval(()=>{
+  if(document.hidden) return;
   if(isReal()){
     if(realAnchor()!==T0){ applyMode(); E.forEach(rebuildSS); save(); }
     NOW = realNow();
@@ -1144,6 +1146,7 @@ setInterval(()=>{
   }
 }, 250);
 setInterval(()=>save(), 5000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ if(isReal()) NOW=realNow(); renderAll(); paintClock(); } });
 
 /* ================= render geral ================= */
 function renderAll(){
@@ -1362,7 +1365,7 @@ function yRange(k,vals){
 function drawChart(k, hoverX){
   const e=BYID[detalheId]; if(!e) return; if(!COL) colors();
   const cv=$('#cc'+k); if(!cv) return;
-  const W=cv.clientWidth, H=cv.clientHeight, dpr=window.devicePixelRatio||1;
+  const W=cv.clientWidth, H=cv.clientHeight, dpr=Math.min(2,window.devicePixelRatio||1);
   if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){ cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr); }
   const g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,W,H);
   const cf=V[k];
@@ -1667,7 +1670,8 @@ const Twin = (() => {
   let ro=null, ok=false, el=null, cv=null, lab=null, R=null, scene=null, cam=null, raf=0, running=false, lastT=0, phase=0;
   const cam0 = {az:-0.6, el:0.36, dist:19.5, tx:1.6, ty:2.3, tz:0};
   let C = {...cam0};
-  const mats = {}, anchors = {}, steps = [];
+  const mats = {}, anchors = {}, steps = [], labEls = {};
+  let colorCache = null, projV = null;
   let oilFill=null, led=null, barrier=null;
   let st = {levels:{}, speed:0.5, oil:80, manut:false, sem:false, labels:[]};
   const H=4.5, ANG=Math.PI/6, RUN=H/Math.tan(ANG), X0=-RUN/2, X1=RUN/2, FLAT=2.2, INC=H/Math.sin(ANG), PATH=FLAT+INC+FLAT, NST=Math.round(PATH/0.4);
@@ -1766,19 +1770,31 @@ const Twin = (() => {
     if(!running) return; raf=requestAnimationFrame(frame);
     const dt=Math.min(0.1,(t-(lastT||t))/1000); lastT=t;
     phase += dt*st.speed*1.2; placeSteps();
-    const pul=0.5+0.5*Math.sin(t/260), SC=STC();
+    const pul=0.5+0.5*Math.sin(t/260);
+    if(!colorCache){ const s=STC(); colorCache={css:s, three:{1:new THREE.Color(s[1]),2:new THREE.Color(s[2]),3:new THREE.Color(s[3])}}; }
+    const SC=colorCache.css;
     for(const k of Object.keys(COMP)){ const m=mats[k]; if(!m) continue; const lv=st.levels[k]?.lvl;
       if(lv==null||lv===0){ m.color.setHex(m.userData.base); m.emissive.setHex(0); }
-      else { const c=new THREE.Color(SC[lv]); m.color.copy(c); m.emissive.copy(c); m.emissiveIntensity = lv===2 ? 0.25+0.55*pul : 0.25+0.2*pul; } }
+      else { const c=colorCache.three[lv]; m.color.copy(c); m.emissive.copy(c); m.emissiveIntensity = lv===2 ? 0.25+0.55*pul : 0.25+0.2*pul; } }
     if(led){ const lv = st.sem ? 2 : Math.max(0,...Object.values(st.levels).map(x=>x.lvl||0)); led.material.color.set(st.sem ? (pul>0.5?SC[2]:'#333') : SC[lv===3?0:lv]); }
     camApply(); R.render(scene,cam); labels();
   }
   function labels(){
-    if(!lab) return; const w=el.clientWidth, h=el.clientHeight; let html='';
-    for(const L of st.labels){ const a=anchors[L.k]; if(!a) continue; const v=a.clone().project(cam); if(v.z>1) continue;
+    if(!lab) return; const w=el.clientWidth, h=el.clientHeight;
+    if(!projV) projV=new THREE.Vector3();
+    const seen=new Set();
+    for(const L of st.labels){ const a=anchors[L.k]; if(!a) continue; const v=projV.copy(a).project(cam); if(v.z>1) continue;
       let x=(v.x*0.5+0.5)*w, y=(-v.y*0.5+0.5)*h; if(x<0||y<0||x>w||y>h) continue; x=Math.min(x, w-200); y=Math.max(y, 56);
-      html+='<div class="tlabel s'+L.lvl+'" style="transform:translate('+Math.round(x)+'px,'+Math.round(y)+'px)"><b>'+L.nome+'</b>'+(L.txt?'<span>'+L.txt+'</span>':'')+'</div>'; }
-    lab.innerHTML=html;
+      seen.add(L.k);
+      let d=labEls[L.k];
+      if(!d){ d=document.createElement('div'); labEls[L.k]=d; lab.appendChild(d); }
+      const cls='tlabel s'+L.lvl; if(d.className!==cls) d.className=cls;
+      const sig=L.nome+'|'+(L.txt||'');
+      if(d.dataset.sig!==sig){ d.dataset.sig=sig; d.innerHTML='<b>'+L.nome+'</b>'+(L.txt?'<span>'+L.txt+'</span>':''); }
+      d.style.display='';
+      d.style.transform='translate('+Math.round(x)+'px,'+Math.round(y)+'px)';
+    }
+    for(const k of Object.keys(labEls)) if(!seen.has(k)) labEls[k].style.display='none';
   }
   function bind(){
     const ptr=new Map(); let pd=0;
@@ -2441,7 +2457,7 @@ function liveCharts(){
 }
 function liveChart(k){
   if(!COL) colors(); const cv=$('#lcc'+k); if(!cv) return;
-  const W=cv.clientWidth, H=cv.clientHeight, dpr=window.devicePixelRatio||1; if(!W||!H) return;
+  const W=cv.clientWidth, H=cv.clientHeight, dpr=Math.min(2,window.devicePixelRatio||1); if(!W||!H) return;
   if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){ cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr); }
   const g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,W,H);
   const cf=V[k], jan=LV.cfg.janela*1000, t1=Date.now(), t0=t1-jan;
